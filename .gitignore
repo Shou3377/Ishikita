@@ -1,8 +1,21 @@
+# 秘密情報
 .env
-*.code-workspace
-.vscode
+
+# データ (VM 上で生成される)
+data/
 *.db
 *.db-wal
 *.db-shm
 *.db-journal
-__pycache__/**
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# ログ
+*.log
+
+# エディタ
+.vscode/
+*.code-workspace

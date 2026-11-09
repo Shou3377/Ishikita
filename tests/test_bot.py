@@ -1,0 +1,79 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from isikitabot import db, weekly
+from isikitabot.bot import AtCoderCog
+
+from .helpers import use_temp_db
+
+CHANNEL_ID = 100
+
+
+class CogTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        use_temp_db(self)
+        self.channel = SimpleNamespace(id=CHANNEL_ID, send=AsyncMock(), guild=None)
+        bot = MagicMock()
+        bot.get_channel.return_value = self.channel
+        self.cog = AtCoderCog(bot, CHANNEL_ID)
+        self.ctx = SimpleNamespace(
+            channel=self.channel,
+            send=AsyncMock(),
+            guild=object(),
+            author=SimpleNamespace(id=1, guild_permissions=SimpleNamespace(manage_guild=True)),
+            command=SimpleNamespace(name='weekly'),
+        )
+
+    async def test_channel_check(self):
+        self.assertTrue(await self.cog.cog_check(self.ctx))
+        self.ctx.channel = SimpleNamespace(id=-1)
+        self.assertFalse(await self.cog.cog_check(self.ctx))
+        self.ctx.command = SimpleNamespace(name='ping')
+        self.assertTrue(await self.cog.cog_check(self.ctx))
+
+    async def test_weekly_toggle(self):
+        weekly_cmd = self.cog.weekly_settings.callback
+        self.assertTrue(db.weekly_notifications_enabled())
+        await weekly_cmd(self.cog, self.ctx, 'off')
+        self.assertFalse(db.weekly_notifications_enabled())
+        with patch.object(weekly, 'pending_weekly_report') as pending:
+            await self.cog.send_pending_weekly_report()
+            pending.assert_not_called()
+        await weekly_cmd(self.cog, self.ctx, 'ON')
+        self.assertTrue(db.weekly_notifications_enabled())
+
+    async def test_weekly_toggle_requires_permission(self):
+        self.ctx.author.guild_permissions.manage_guild = False
+        await self.cog.weekly_settings.callback(self.cog, self.ctx, 'off')
+        self.assertTrue(db.weekly_notifications_enabled())
+        await self.cog.weekly_settings.callback(self.cog, self.ctx, 'invalid')
+        self.assertTrue(db.weekly_notifications_enabled())
+
+    async def test_report_sent_and_marked(self):
+        with patch.object(weekly, 'pending_weekly_report', return_value=(1, [(0, 'p0'), (1, 'p1')])), \
+                patch.object(weekly, 'mark_sent') as mark_sent:
+            await self.cog.send_pending_weekly_report()
+        self.assertEqual([c.args[0] for c in self.channel.send.await_args_list], ['p0', 'p1'])
+        self.assertEqual([c.args for c in mark_sent.call_args_list], [(1, 0), (1, 1)])
+
+    async def test_disable_during_report_preparation(self):
+        def prepare(_names):
+            db.set_weekly_notifications(False)
+            return 1, [(0, 'report')]
+        with patch.object(weekly, 'pending_weekly_report', side_effect=prepare):
+            await self.cog.send_pending_weekly_report()
+        self.channel.send.assert_not_awaited()
+
+    async def test_report_failure_is_logged_not_raised(self):
+        with patch.object(weekly, 'pending_weekly_report', side_effect=weekly.ReportError('x')), \
+                self.assertLogs('isikitabot.bot', 'ERROR'):
+            await self.cog.send_pending_weekly_report()
+
+    async def test_showstatus_unregistered(self):
+        await self.cog.showstatus.callback(self.cog, self.ctx)
+        self.assertIn('登録されていません', self.ctx.send.await_args.args[0])
+
+
+if __name__ == '__main__':
+    unittest.main()

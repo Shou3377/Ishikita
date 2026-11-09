@@ -1,37 +1,149 @@
-﻿### プログラムの概要
+﻿# IsikitaBot
 
-コマンドでユーザーとAtCoderのユーザー名を紐づけ.
-AtCoderのデータを取得し，ポイントに変換．
+AtCoder で AC した問題の difficulty をポイントに換算し、Discord で集計・通知する Bot です。
 
-→　SQL
+- Discord アカウントと AtCoder ID を紐づける
+- その週に**初めて** AC した問題の difficulty 合計をポイントとする（再 AC は数えない／diff 未設定は 0 点）
+- 週は **日曜 0:00（日本時間）** 区切り。毎週日曜 0 時を過ぎると前週のランキングを自動通知
 
-### 構成
+データは [AtCoder Problems](https://kenkoooo.com/atcoder/) の API から取得します。
+
+## コマンド
+
+Bot は `.env` の `CHANNEL_ID` で指定したチャンネルでのみ反応します（`!ping` を除く）。
+
+| コマンド | 内容 |
+| --- | --- |
+| `!idregister <AtCoder ID>` | 自分の Discord アカウントに AtCoder ID を登録 |
+| `!showstatus` | 今週と累計の AC 数・ポイントを表示 |
+| `!weeklyreport` | 今週（日曜 0 時〜現在）のランキングを表示 |
+| `!weekly` / `!weekly on` / `!weekly off` | 週間通知の状態確認／再開／停止（変更は「サーバー管理」権限が必要） |
+| `!ping` | 動作確認（`pong!` と返す） |
+| `!help` | コマンド一覧 |
+
+## 構成
+
+```
+IsikitaBot/
+├── isikitabot/          # Bot 本体 (python -m isikitabot で起動)
+│   ├── __main__.py      # エントリポイント: 設定読込 → DB 初期化 → Bot 起動
+│   ├── config.py        # .env / 環境変数の読み込み
+│   ├── bot.py           # Discord のコマンドと週間通知タスク
+│   ├── weekly.py        # 週の区切り・ポイント集計・ランキング作成
+│   ├── atcoder.py       # AtCoder / AtCoder Problems API の呼び出し
+│   └── db.py            # SQLite の読み書き
+├── tests/               # ユニットテスト
+├── deploy/              # GCE VM 用 (systemd ユニット, セットアップ/更新スクリプト)
+├── data/                # SQLite DB (自動生成, git 管理外)
+├── .env.example         # 設定ファイルの雛形
+└── requirements.txt
+```
+
+依存関係は `bot → weekly → atcoder → db` の一方向です。
+
+### 処理の流れ
+
+1. `!showstatus` や週間通知のタイミングで、各ユーザーの新しい提出だけを API から差分取得（`atcoder.sync_submissions`）
+2. AC した問題と**初 AC 時刻**を DB (`atcoder_ac_problems`) に保存
+3. 期間内に初 AC した問題の difficulty を合計（difficulty は 1 時間キャッシュ）
 
 ### 週間通知
 
-Bot稼働中、毎週土曜24時（日曜0時・日本時間）を過ぎた最初のチェックで、
-`CHANNEL_ID` に登録ユーザー全員の週間獲得ポイントを送信します（チェック間隔1分）。
-対象は直前の日曜0時以上、今回の日曜0時未満に初めてACした問題です。
-通知作成時のdifficultyを合計し、diff未設定の問題は0点とします。
-再ACや過去の問題のdifficulty変更は、新規獲得として数えません。
+- 5 分ごとに「直近の終了済み週が通知済みか」を確認し、未通知なら送信します（起動直後も確認）
+- 本文は最初に作成した時点で DB (`weekly_reports`) に保存し、ページごとに送信済みを記録します。
+  API 取得や送信に失敗した場合は次のチェックで再試行します
+- Bot が止まっている間は送信できないので、常時起動しておいてください（下記 VM 運用）
 
-初回は既存ユーザーの提出履歴を再取得するため、通知まで時間がかかる場合があります。
-起動時にも直近の終了済み週を確認し、未通知なら送信します。
-通知済みの週はDBに保存します。送信直後・記録直前にプロセスが停止した場合は、
-再送される可能性があります。API取得や送信の失敗は次のチェックで再試行します。
-Bot停止中の定刻送信はできないため、常時起動しておいてください。
+### データベース
 
-検証: `python -m unittest test_weekly -v`
+`data/user_data.db`（`DB_PATH` で変更可）。テーブル構成は旧バージョンと互換なので、
+以前の `user_data.db` をそのまま `data/` に移せば引き継げます。
 
-### ??
+| テーブル | 内容 |
+| --- | --- |
+| `user_mapping` | Discord ユーザー ID ↔ AtCoder ID |
+| `atcoder_sync` | AtCoder ID ごとの取得済み提出時刻（差分取得用） |
+| `atcoder_ac_problems` | AC 済み問題と初 AC 時刻 |
+| `bot_settings` | 週間通知の ON/OFF |
+| `weekly_reports` | 週間通知の本文と送信済みフラグ |
 
-main.py
-    discordbot.py
+## 事前準備（Discord）
 
-discordbot.py
-    managedb.py
-    atcoderapi.py
+1. [Discord Developer Portal](https://discord.com/developers/applications) でアプリと Bot を作成し、トークンを控える
+2. **Bot > Privileged Gateway Intents** で **MESSAGE CONTENT INTENT** を ON
+3. OAuth2 > URL Generator で `bot` スコープ、権限は「メッセージを送信」「メッセージ履歴を読む」「チャンネルを見る」を付けてサーバーに招待
+4. Discord の開発者モードを ON にし、通知先チャンネルを右クリック →「ID をコピー」
 
-managedb.py
-    discordbot.py
-    atcoderapi.py
+## Google Cloud VM で常時稼働させる
+
+### 1. VM を作成
+
+Google Cloud Console → Compute Engine → VM インスタンス → 「インスタンスを作成」
+
+- マシンタイプ: `e2-micro`（無料枠の対象リージョン: `us-west1` / `us-central1` / `us-east1`）
+- ブートディスク: Debian 12 または Ubuntu 24.04 LTS（標準永続ディスク 30GB まで無料枠）
+- ファイアウォール: 受信ポートを開ける必要はありません（Bot は外向き通信のみ）
+
+### 2. セットアップ
+
+Console の「SSH」ボタンで VM に入り、以下を実行します。
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+git clone https://github.com/Shou3377/Ishikita.git IsikitaBot
+cd IsikitaBot
+bash deploy/setup.sh          # 初回は .env を作って止まる
+nano .env                     # DISCORD_TOKEN と CHANNEL_ID を記入
+bash deploy/setup.sh          # 再実行すると systemd に登録されて起動する
+```
+
+`setup.sh` は Python 仮想環境（`.venv`）を作り、`deploy/isikitabot.service` を systemd に登録します。
+これで VM の再起動やクラッシュ時にも自動で起動し直します。
+
+### 3. 運用コマンド
+
+```bash
+sudo systemctl status isikitabot     # 状態確認
+journalctl -u isikitabot -f          # ログを追う
+journalctl -u isikitabot --since today
+sudo systemctl restart isikitabot    # 再起動
+sudo systemctl stop isikitabot       # 停止
+bash deploy/update.sh                # git pull → 依存更新 → 再起動
+```
+
+### 旧バージョンからの移行（VM に旧 DB がある場合）
+
+```bash
+sudo systemctl stop isikitabot 2>/dev/null   # 旧 Bot を動かしていれば止める
+cd ~/IsikitaBot
+git pull
+mkdir -p data && mv user_data.db data/user_data.db
+bash deploy/setup.sh
+```
+
+旧版を `nohup python main.py &` や `screen` などで動かしていた場合は、そのプロセスも止めてください
+（二重起動すると通知が重複します）。
+
+### バックアップ
+
+DB は 1 ファイルなので、定期的にコピーしておくと安心です。
+
+```bash
+sqlite3 data/user_data.db ".backup data/backup-$(date +%F).db"   # sqlite3 は apt で導入
+```
+
+## ローカルでの開発
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows (macOS/Linux は source .venv/bin/activate)
+pip install -r requirements.txt
+copy .env.example .env          # 中身を記入 (テスト用サーバー/チャンネル推奨)
+python -m isikitabot
+```
+
+テスト:
+
+```bash
+python -m unittest discover -s tests -t . -v
+```

@@ -1,0 +1,21 @@
+# systemd ユニットのテンプレート. deploy/setup.sh が __USER__ と __DIR__ を置き換えて
+# /etc/systemd/system/isikitabot.service に配置する.
+[Unit]
+Description=IsikitaBot (AtCoder Discord bot)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+ExecStart=__DIR__/.venv/bin/python -m isikitabot
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+# 設定ミスで即終了を繰り返す場合は 5 分で 10 回までに抑える
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Install]
+WantedBy=multi-user.target

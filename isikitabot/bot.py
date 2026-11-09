@@ -1,0 +1,209 @@
+"""Discord Bot 本体 (コマンドと週間通知タスク)."""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import discord
+from discord.ext import commands, tasks
+
+from . import atcoder, db, weekly
+
+log = logging.getLogger(__name__)
+
+WEEKLY_CHECK_MINUTES = 5
+
+HELP_TEXT = (
+    '!idregister AtCoderユーザー名\n'
+    '   自分のDiscordアカウントにAtCoder IDを登録します。例: !idregister chokudai\n'
+    '!showstatus\n'
+    '   今週と累計のAC数・獲得ポイントを表示します。\n'
+    '!weeklyreport\n'
+    '   今週の獲得ポイントランキングを表示します。\n'
+    '!weekly / !weekly on / !weekly off\n'
+    '   週間通知の状態確認 / 再開 / 停止（変更には「サーバー管理」権限が必要）。\n'
+    '!ping\n'
+    '   Botが動いていれば pong! と返します。\n'
+    '!help\n'
+    '   この案内を表示します。\n'
+    '\n'
+    '週は日曜0時（日本時間）区切りです。その週に初めてACした問題のdifficulty合計がポイントです。\n'
+    '再ACは数えず、difficulty未設定の問題は0点です。\n'
+    '毎週日曜0時を過ぎると、前の1週間のランキングを自動で通知します。'
+)
+
+NO_MENTIONS = discord.AllowedMentions.none()
+
+
+class AtCoderCog(commands.Cog):
+    def __init__(self, bot: commands.Bot, channel_id: int):
+        self.bot = bot
+        self.channel_id = channel_id
+        self._report_lock = asyncio.Lock()
+
+    async def cog_load(self) -> None:
+        self.weekly_report_task.start()
+
+    async def cog_unload(self) -> None:
+        self.weekly_report_task.cancel()
+
+    async def cog_check(self, ctx: commands.Context) -> bool:
+        # !ping 以外は指定チャンネルでのみ反応する.
+        return ctx.command.name == 'ping' or ctx.channel.id == self.channel_id
+
+    async def reply(self, ctx: commands.Context, content: str) -> None:
+        await ctx.send(content, allowed_mentions=NO_MENTIONS)
+
+    async def get_channel(self) -> discord.abc.Messageable:
+        return self.bot.get_channel(self.channel_id) or await self.bot.fetch_channel(self.channel_id)
+
+    async def display_names(self) -> dict[str, str]:
+        """登録ユーザーの {Discord ID: サーバーでの表示名}. 引けない人は ID のまま."""
+        channel = await self.get_channel()
+        guild = getattr(channel, 'guild', None)
+        names = {}
+        for discord_id, _ in await asyncio.to_thread(db.list_users):
+            try:
+                member = guild and (guild.get_member(int(discord_id))
+                                    or await guild.fetch_member(int(discord_id)))
+            except (discord.HTTPException, ValueError):
+                member = None
+            if member:
+                names[discord_id] = member.display_name
+        return names
+
+    # ---- コマンド ----
+
+    @commands.command(name='help')
+    async def help_command(self, ctx: commands.Context) -> None:
+        await self.reply(ctx, HELP_TEXT)
+
+    @commands.command()
+    async def ping(self, ctx: commands.Context) -> None:
+        await ctx.send('pong!')
+
+    @commands.command()
+    async def idregister(self, ctx: commands.Context, atcoder_user_id: str | None = None) -> None:
+        if not atcoder_user_id:
+            await self.reply(ctx, '使い方: !idregister AtCoderユーザー名')
+            return
+        if not await asyncio.to_thread(atcoder.user_exists, atcoder_user_id):
+            await self.reply(ctx, 'AtCoder のユーザーが見つかりませんでした。IDを確認してもう一度入力してください。')
+            return
+        await asyncio.to_thread(db.register_user, str(ctx.author.id), atcoder_user_id)
+        await self.reply(
+            ctx,
+            f'{atcoder_user_id} を登録しました。\n'
+            '`!showstatus` で提出履歴を取得します（初回は少し時間がかかります）。',
+        )
+
+    @commands.command()
+    async def showstatus(self, ctx: commands.Context) -> None:
+        atcoder_user_id = await asyncio.to_thread(db.get_atcoder_id, str(ctx.author.id))
+        if atcoder_user_id is None:
+            await self.reply(ctx, 'AtCoder ID が登録されていません。`!idregister AtCoderユーザー名` で登録してください。')
+            return
+
+        async with ctx.typing():
+            status = await asyncio.to_thread(weekly.user_status, atcoder_user_id)
+        if status is None:
+            await self.reply(ctx, 'AC一覧またはdifficultyを取得できませんでした。時間をおいて再度お試しください。')
+            return
+
+        week, total = status.week, status.total
+        lines = [
+            atcoder_user_id,
+            f'   今週の新規AC数 : {week.ac_count}',
+            f'   今週の獲得ポイント（diff合計） : {week.points:,}pt',
+        ]
+        if week.unrated:
+            lines.append(f'   diff未設定 : {week.unrated}問（0点）')
+        lines += [
+            '',
+            '累計 :',
+            f'   累計AC数 : {total.ac_count}',
+            f'   累計獲得ポイント（diff合計） : {total.points:,}pt',
+        ]
+        if total.unrated:
+            lines.append(f'   diff未設定 : {total.unrated}問（0点）')
+        lines += ['', f'https://atcoder.jp/users/{atcoder_user_id}']
+        await self.reply(ctx, '\n'.join(lines))
+
+    @commands.command()
+    async def weeklyreport(self, ctx: commands.Context) -> None:
+        async with ctx.typing():
+            try:
+                pages = await asyncio.to_thread(weekly.current_week_report, await self.display_names())
+            except weekly.ReportError:
+                log.warning('今週のランキング作成に失敗', exc_info=True)
+                await self.reply(ctx, 'difficultyの取得に失敗しました。時間をおいて再度お試しください。')
+                return
+        for page in pages:
+            await self.reply(ctx, page)
+
+    @commands.command(name='weekly')
+    async def weekly_settings(self, ctx: commands.Context, mode: str | None = None) -> None:
+        mode = mode.lower() if mode else None
+        if mode not in (None, 'on', 'off'):
+            await self.reply(ctx, '使い方: !weekly（状態確認） / !weekly on（再開） / !weekly off（停止）')
+            return
+        if mode is not None:
+            if ctx.guild is None or not ctx.author.guild_permissions.manage_guild:
+                await self.reply(ctx, '設定の変更には「サーバー管理」権限が必要です。')
+                return
+            await asyncio.to_thread(db.set_weekly_notifications, mode == 'on')
+
+        enabled = await asyncio.to_thread(db.weekly_notifications_enabled)
+        message = '週間通知はONです。' if enabled else '週間通知はOFFです。'
+        if mode == 'on':
+            message += '次回チェック時に、直近の終了済み週が未通知なら送信します。'
+        await self.reply(ctx, message)
+
+    # ---- 週間通知 ----
+
+    @tasks.loop(minutes=WEEKLY_CHECK_MINUTES)
+    async def weekly_report_task(self) -> None:
+        await self.send_pending_weekly_report()
+
+    @weekly_report_task.before_loop
+    async def before_weekly_report(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def send_pending_weekly_report(self) -> None:
+        """直近の終了済み週が未通知なら送る. 失敗しても次回チェックで再試行される."""
+        async with self._report_lock:
+            try:
+                if not await asyncio.to_thread(db.weekly_notifications_enabled):
+                    return
+                key, pages = await asyncio.to_thread(
+                    weekly.pending_weekly_report, await self.display_names())
+                if not pages:
+                    return
+                channel = await self.get_channel()
+                for page, content in pages:
+                    if not await asyncio.to_thread(db.weekly_notifications_enabled):
+                        return
+                    await channel.send(content, allowed_mentions=NO_MENTIONS)
+                    await asyncio.to_thread(weekly.mark_sent, key, page)
+                log.info('週間通知を送信しました (week_end=%s)', key)
+            except Exception:
+                log.exception('週間通知に失敗しました。次回チェック時に再試行します。')
+
+
+class IsikitaBot(commands.Bot):
+    def __init__(self, channel_id: int):
+        intents = discord.Intents.default()
+        intents.message_content = True  # Developer Portal で MESSAGE CONTENT INTENT を有効化しておく
+        super().__init__(command_prefix='!', intents=intents, help_command=None)
+        self.channel_id = channel_id
+
+    async def setup_hook(self) -> None:
+        await self.add_cog(AtCoderCog(self, self.channel_id))
+
+    async def on_ready(self) -> None:
+        log.info('ログインしました: %s (ID: %s)', self.user, self.user.id)
+
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
+        if isinstance(error, (commands.CommandNotFound, commands.CheckFailure)):
+            return
+        log.error('コマンド %s でエラー', ctx.command, exc_info=error)
