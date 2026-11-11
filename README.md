@@ -99,13 +99,33 @@ Google Cloud Console → Compute Engine → VM インスタンス → 「イン�
 - ブートディスク: Debian 12 または Ubuntu 24.04 LTS（標準永続ディスク 30GB まで無料枠）
 - ファイアウォール: 受信ポートを開ける必要はありません（Bot は外向き通信のみ）
 
-### 2. セットアップ
+### 2. GitHub から取得できるようにする（デプロイキー）
 
-Console の「SSH」ボタンで VM に入り、以下を実行します。
+リポジトリは非公開なので、VM 専用の読み取り専用キーを登録します。Console の「SSH」ボタンで VM に入り、以下を実行します。
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
-git clone https://github.com/Shou3377/Ishikita.git IsikitaBot
+ssh-keygen -t ed25519 -f ~/.ssh/ishikita_deploy -N "" -C "isikitabot-vm"
+cat >> ~/.ssh/config <<'CONF'
+Host github.com
+    IdentityFile ~/.ssh/ishikita_deploy
+    IdentitiesOnly yes
+CONF
+chmod 600 ~/.ssh/config
+cat ~/.ssh/ishikita_deploy.pub      # 表示された 1 行をコピー
+```
+
+GitHub のリポジトリ → **Settings → Deploy keys → Add deploy key** に貼り付けます
+（タイトルは `GCE VM` など。**Allow write access はチェックしない**）。
+
+```bash
+ssh -T git@github.com               # 初回は yes。"successfully authenticated" と出れば OK
+```
+
+### 3. セットアップ
+
+```bash
+git clone git@github.com:Shou3377/Ishikita.git IsikitaBot
 cd IsikitaBot
 bash deploy/setup.sh          # 初回は .env を作って止まる
 nano .env                     # DISCORD_TOKEN と CHANNEL_ID を記入
@@ -116,7 +136,7 @@ bash deploy/setup.sh          # 再実行すると systemd に登録されて起
 これで VM の再起動やクラッシュ時にも自動で起動し直します。
 Bot プロセスは一般ユーザー権限で動き、書き込めるのは `data/` だけに制限しています（`DB_PATH` を `data/` の外に変える場合は、ユニットの `ReadWritePaths` も変更してください）。
 
-### 3. 運用コマンド
+### 4. 運用コマンド
 
 ```bash
 sudo systemctl status isikitabot     # 状態確認
@@ -127,13 +147,19 @@ sudo systemctl stop isikitabot       # 停止
 bash deploy/update.sh                # git pull → 依存更新 → 再起動
 ```
 
-### 旧バージョンからの移行（VM に旧 DB がある場合）
+### 旧バージョンからの移行（VM に旧版の clone がある場合）
+
+手順 2 のデプロイキーを登録してから、既存のフォルダで以下を実行します。
+リポジトリを作り直して履歴が変わったため、`git pull` ではなく `reset` で合わせます
+（`.env` と DB は git 管理外なので消えません）。
 
 ```bash
 sudo systemctl stop isikitabot 2>/dev/null   # 旧 Bot を動かしていれば止める
 cd ~/IsikitaBot
-git pull
-mkdir -p data && mv user_data.db data/user_data.db
+git remote set-url origin git@github.com:Shou3377/Ishikita.git
+git fetch origin
+git reset --hard origin/main
+mkdir -p data && [ -f user_data.db ] && mv user_data.db data/user_data.db
 bash deploy/setup.sh
 ```
 
