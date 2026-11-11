@@ -7,11 +7,12 @@ import logging
 import discord
 from discord.ext import commands, tasks
 
-from . import atcoder, db, weekly
+from . import atcoder, contests, db, weekly
 
 log = logging.getLogger(__name__)
 
 WEEKLY_CHECK_MINUTES = 5
+REMINDER_CHECK_MINUTES = 1
 
 HELP_TEXT = (
     '!idregister AtCoderユーザー名\n'
@@ -22,14 +23,16 @@ HELP_TEXT = (
     '   今週の獲得ポイントランキングを表示します。\n'
     '!weekly / !weekly on / !weekly off\n'
     '   週間通知の状態確認 / 再開 / 停止（変更には「サーバー管理」権限が必要）。\n'
+    '!reminder / !reminder arc on / !reminder abc off\n'
+    '   コンテスト開始15分前リマインドの対象確認 / 変更（abc, arc, agc, ahc。変更には「サーバー管理」権限が必要）。\n'
     '!ping\n'
     '   Botが動いていれば pong! と返します。\n'
     '!help\n'
     '   この案内を表示します。\n'
     '\n'
-    '週は日曜0時（日本時間）区切りです。その週に初めてACした問題のdifficulty合計がポイントです。\n'
+    '週は金曜24時（日本時間）区切りです。その週に初めてACした問題のdifficulty合計がポイントです。\n'
     '再ACは数えず、difficulty未設定の問題は0点です。\n'
-    '毎週日曜0時を過ぎると、前の1週間のランキングを自動で通知します。'
+    '毎週金曜24時を過ぎると、その週（土曜0時〜金曜24時）のランキングを自動で通知します。'
 )
 
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -43,9 +46,11 @@ class AtCoderCog(commands.Cog):
 
     async def cog_load(self) -> None:
         self.weekly_report_task.start()
+        self.reminder_task.start()
 
     async def cog_unload(self) -> None:
         self.weekly_report_task.cancel()
+        self.reminder_task.cancel()
 
     async def cog_check(self, ctx: commands.Context) -> bool:
         # !ping 以外は指定チャンネルでのみ反応する.
@@ -79,10 +84,12 @@ class AtCoderCog(commands.Cog):
         await self.reply(ctx, HELP_TEXT)
 
     @commands.command()
+    @commands.cooldown(1, 5, commands.BucketType.channel)
     async def ping(self, ctx: commands.Context) -> None:
         await ctx.send('pong!')
 
     @commands.command()
+    @commands.cooldown(1, 10, commands.BucketType.user)
     async def idregister(self, ctx: commands.Context, atcoder_user_id: str | None = None) -> None:
         if not atcoder_user_id:
             await self.reply(ctx, '使い方: !idregister AtCoderユーザー名')
@@ -98,6 +105,7 @@ class AtCoderCog(commands.Cog):
         )
 
     @commands.command()
+    @commands.cooldown(1, 30, commands.BucketType.user)
     async def showstatus(self, ctx: commands.Context) -> None:
         atcoder_user_id = await asyncio.to_thread(db.get_atcoder_id, str(ctx.author.id))
         if atcoder_user_id is None:
@@ -130,6 +138,7 @@ class AtCoderCog(commands.Cog):
         await self.reply(ctx, '\n'.join(lines))
 
     @commands.command()
+    @commands.cooldown(1, 300, commands.BucketType.channel)
     async def weeklyreport(self, ctx: commands.Context) -> None:
         async with ctx.typing():
             try:
@@ -158,6 +167,60 @@ class AtCoderCog(commands.Cog):
         if mode == 'on':
             message += '次回チェック時に、直近の終了済み週が未通知なら送信します。'
         await self.reply(ctx, message)
+
+    @commands.command(name='reminder')
+    async def reminder_settings(self, ctx: commands.Context,
+                                contest_type: str | None = None, mode: str | None = None) -> None:
+        usage = ('使い方: !reminder（状態確認） / !reminder <種類> on|off\n'
+                 f'種類: {", ".join(contests.CONTEST_TYPES)}　例: !reminder arc on')
+        types = await asyncio.to_thread(db.reminder_types, contests.DEFAULT_TYPES)
+
+        if contest_type is not None:
+            contest_type, mode = contest_type.lower(), (mode or '').lower()
+            if contest_type not in contests.CONTEST_TYPES or mode not in ('on', 'off'):
+                await self.reply(ctx, usage)
+                return
+            if ctx.guild is None or not ctx.author.guild_permissions.manage_guild:
+                await self.reply(ctx, '設定の変更には「サーバー管理」権限が必要です。')
+                return
+            if mode == 'on':
+                types.add(contest_type)
+            else:
+                types.discard(contest_type)
+            await asyncio.to_thread(db.set_reminder_types, types)
+
+        lines = ['コンテスト開始15分前のリマインド:']
+        lines += [f'   {"✅" if t in types else "⬜"} {t.upper()}（{name}）'
+                  for t, name in contests.CONTEST_TYPES.items()]
+        await self.reply(ctx, '\n'.join(lines))
+
+    # ---- コンテストのリマインド ----
+
+    @tasks.loop(minutes=REMINDER_CHECK_MINUTES)
+    async def reminder_task(self) -> None:
+        await self.send_due_reminders()
+
+    @reminder_task.before_loop
+    async def before_reminder(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def send_due_reminders(self) -> None:
+        """開始 15 分前を過ぎた未リマインドのコンテストを通知する."""
+        try:
+            upcoming = await asyncio.to_thread(contests.upcoming_contests)
+            if not upcoming:
+                return
+            types = await asyncio.to_thread(db.reminder_types, contests.DEFAULT_TYPES)
+            now = weekly.now_jst()
+            for contest in contests.due_reminders(upcoming, types, now):
+                if await asyncio.to_thread(db.reminder_sent, contest.contest_id):
+                    continue
+                channel = await self.get_channel()
+                await channel.send(contests.reminder_message(contest), allowed_mentions=NO_MENTIONS)
+                await asyncio.to_thread(db.mark_reminder_sent, contest.contest_id, int(now.timestamp()))
+                log.info('リマインドを送信しました: %s', contest.contest_id)
+        except Exception:
+            log.exception('コンテストのリマインドに失敗しました。次回チェック時に再試行します。')
 
     # ---- 週間通知 ----
 
@@ -204,6 +267,8 @@ class IsikitaBot(commands.Bot):
         log.info('ログインしました: %s (ID: %s)', self.user, self.user.id)
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
-        if isinstance(error, (commands.CommandNotFound, commands.CheckFailure)):
+        # 連打 (クールダウン中) や対象外チャンネルからのコマンドは黙って無視する.
+        if isinstance(error, (commands.CommandNotFound, commands.CheckFailure,
+                              commands.CommandOnCooldown)):
             return
         log.error('コマンド %s でエラー', ctx.command, exc_info=error)

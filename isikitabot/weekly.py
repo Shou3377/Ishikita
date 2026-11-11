@@ -1,7 +1,10 @@
-"""週ごとのポイント集計. 週の区切りは日曜 0:00 (日本時間).
+"""週ごとのポイント集計. 週の区切りは土曜 0:00 = 金曜 24:00 (日本時間).
 
 ポイント = 期間内に「初めて」AC した問題の difficulty 合計.
 difficulty 未設定の問題は 0 点. 再 AC は数えない.
+
+土日のコンテストの問題は difficulty が付くまで数日かかるため,
+週末の直後ではなく金曜 24:00 で締めて集計する.
 """
 from __future__ import annotations
 
@@ -11,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from . import atcoder, db
 
 JST = timezone(timedelta(hours=9))
+WEEK_START_WEEKDAY = 5  # 土曜 (月曜 = 0)
+REPORT_GRACE = timedelta(days=1)  # 週の終わりからこの時間を過ぎた未送信の通知は送らない
 DISCORD_PAGE_LIMIT = 1900  # Discord の 2000 文字制限に余裕を持たせる
 
 
@@ -38,10 +43,10 @@ def now_jst() -> datetime:
 
 
 def week_start(now: datetime | None = None) -> datetime:
-    """now を含む週の開始 (直近の日曜 0:00 JST)."""
+    """now を含む週の開始 (直近の土曜 0:00 JST)."""
     now = (now or now_jst()).astimezone(JST)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    return midnight - timedelta(days=(midnight.weekday() + 1) % 7)
+    return midnight - timedelta(days=(midnight.weekday() - WEEK_START_WEEKDAY) % 7)
 
 
 def last_completed_week(now: datetime | None = None) -> tuple[datetime, datetime]:
@@ -113,12 +118,24 @@ def paginate(header: str, lines: list[str]) -> list[str]:
     return pages
 
 
+_WEEKDAYS = '月火水木金土日'
+
+
+def format_jst(moment: datetime, *, end: bool = False) -> str:
+    """'11/14(土) 00:00'. end=True なら 0:00 を前日の 24:00 と書く."""
+    moment = moment.astimezone(JST)
+    if end and (moment.hour, moment.minute) == (0, 0):
+        prev = moment - timedelta(days=1)
+        return f'{prev:%m/%d}({_WEEKDAYS[prev.weekday()]}) 24:00'
+    return f'{moment:%m/%d}({_WEEKDAYS[moment.weekday()]}) {moment:%H:%M}'
+
+
 def report_header(start: datetime, end: datetime) -> str:
-    return f'週間獲得ポイント（日本時間）\n{start:%Y/%m/%d %H:%M} ～ {end:%Y/%m/%d %H:%M}\n'
+    return f'週間獲得ポイント（日本時間）\n{format_jst(start)} ～ {format_jst(end, end=True)}\n'
 
 
 def current_week_report(user_names: dict[str, str], now: datetime | None = None) -> list[str]:
-    """今週 (日曜 0:00 から現在まで) のランキング. 取得できなかったユーザーは省く."""
+    """今週 (土曜 0:00 から現在まで) のランキング. 取得できなかったユーザーは省く."""
     now = (now or now_jst()).astimezone(JST)
     start = week_start(now)
     lines = ranking_lines(start, int(now.timestamp()) + 1, user_names, skip_failed=True)
@@ -130,12 +147,17 @@ def pending_weekly_report(user_names: dict[str, str],
     """直近の終了済み週の通知のうち, 未送信のページを返す.
 
     初回呼び出し時に本文を作って DB に保存するので, 再試行しても内容は変わらない.
+    週の終わりから REPORT_GRACE 以上たっていて未作成なら, 古いので送らない
+    (長時間停止していた場合や, 週の区切りを変えた直後の誤送信を防ぐ).
     戻り値: (週のキー, [(page, content), ...])
     """
+    now = (now or now_jst()).astimezone(JST)
     start, end = last_completed_week(now)
     key = int(end.timestamp())
     saved = db.get_report_pages(key)
     if not saved:
+        if now - end > REPORT_GRACE:
+            return key, []
         lines = ranking_lines(start, key, user_names, skip_failed=False)
         db.save_report_pages(key, paginate(report_header(start, end), lines or ['登録ユーザーはいません。']))
         saved = db.get_report_pages(key)

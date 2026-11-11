@@ -4,8 +4,9 @@
     user_mapping         Discord ユーザー ID と AtCoder ID の対応
     atcoder_sync         AtCoder ID ごとの取得済み提出時刻 (差分取得のカーソル)
     atcoder_ac_problems  AtCoder ID ごとの AC 済み問題と初 AC 時刻
-    bot_settings         Bot の設定値 (週間通知の ON/OFF)
+    bot_settings         Bot の設定値 (週間通知の ON/OFF, リマインド対象)
     weekly_reports       週間通知の本文と送信済みフラグ
+    contest_reminders    リマインド送信済みのコンテスト
 """
 from __future__ import annotations
 
@@ -72,6 +73,11 @@ def init_db() -> None:
                 content TEXT NOT NULL,
                 sent INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (week_end, page)
+            )''')
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS contest_reminders (
+                contest_id TEXT PRIMARY KEY,
+                sent_at INTEGER NOT NULL
             )''')
 
         # 旧形式: first_ac_second が無い場合は列を追加し, 履歴を取り直させる.
@@ -154,20 +160,53 @@ def first_ac_problems(atcoder_user_id: str, start_second: int, end_second: int) 
 
 # ---- 設定 ----
 
-def weekly_notifications_enabled() -> bool:
+def _get_setting(name: str) -> str | None:
     with _connect() as conn:
-        row = conn.execute(
-            "SELECT value FROM bot_settings WHERE name = 'weekly_notifications'"
-        ).fetchone()
-    return row is None or row[0] == 'on'
+        row = conn.execute('SELECT value FROM bot_settings WHERE name = ?', (name,)).fetchone()
+    return row[0] if row else None
+
+
+def _set_setting(name: str, value: str) -> None:
+    with _connect() as conn:
+        conn.execute('''
+            INSERT INTO bot_settings (name, value) VALUES (?, ?)
+            ON CONFLICT(name) DO UPDATE SET value = excluded.value
+        ''', (name, value))
+
+
+def weekly_notifications_enabled() -> bool:
+    return _get_setting('weekly_notifications') != 'off'
 
 
 def set_weekly_notifications(enabled: bool) -> None:
+    _set_setting('weekly_notifications', 'on' if enabled else 'off')
+
+
+def reminder_types(default: frozenset[str]) -> set[str]:
+    """リマインド対象のコンテスト種類 ({'abc', 'arc'} など). 未設定なら default."""
+    value = _get_setting('reminder_types')
+    if value is None:
+        return set(default)
+    return {t for t in value.split(',') if t}
+
+
+def set_reminder_types(types: set[str]) -> None:
+    _set_setting('reminder_types', ','.join(sorted(types)))
+
+
+# ---- コンテストのリマインド ----
+
+def reminder_sent(contest_id: str) -> bool:
     with _connect() as conn:
-        conn.execute('''
-            INSERT INTO bot_settings (name, value) VALUES ('weekly_notifications', ?)
-            ON CONFLICT(name) DO UPDATE SET value = excluded.value
-        ''', ('on' if enabled else 'off',))
+        return conn.execute(
+            'SELECT 1 FROM contest_reminders WHERE contest_id = ?', (contest_id,)
+        ).fetchone() is not None
+
+
+def mark_reminder_sent(contest_id: str, sent_at: int) -> None:
+    with _connect() as conn:
+        conn.execute('INSERT OR IGNORE INTO contest_reminders (contest_id, sent_at) VALUES (?, ?)',
+                     (contest_id, sent_at))
 
 
 # ---- 週間通知 ----

@@ -16,6 +16,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
 mkdir -p data
+chmod 700 data
 if [ ! -f .env ]; then
     cp .env.example .env
     chmod 600 .env
@@ -23,6 +24,8 @@ if [ ! -f .env ]; then
     echo "   nano $APP_DIR/.env"
     exit 1
 fi
+
+chmod 600 .env  # トークンを他のユーザーから読めないようにする
 
 echo "==> systemd に登録"
 sed -e "s|__USER__|$APP_USER|g" -e "s|__DIR__|$APP_DIR|g" deploy/isikitabot.service \

@@ -4,7 +4,8 @@ AtCoder で AC した問題の difficulty をポイントに換算し、Discord 
 
 - Discord アカウントと AtCoder ID を紐づける
 - その週に**初めて** AC した問題の difficulty 合計をポイントとする（再 AC は数えない／diff 未設定は 0 点）
-- 週は **日曜 0:00（日本時間）** 区切り。毎週日曜 0 時を過ぎると前週のランキングを自動通知
+- 週は **金曜 24:00（日本時間）** 区切り（土曜 0:00〜金曜 24:00）。毎週金曜 24 時にその週のランキングを自動通知
+- AtCoder のコンテスト開始 **15 分前** にリマインド（既定は ABC のみ。ARC / AGC / AHC も設定で追加可）
 
 データは [AtCoder Problems](https://kenkoooo.com/atcoder/) の API から取得します。
 
@@ -12,12 +13,15 @@ AtCoder で AC した問題の difficulty をポイントに換算し、Discord 
 
 Bot は `.env` の `CHANNEL_ID` で指定したチャンネルでのみ反応します（`!ping` を除く）。
 
+連打対策として、`!showstatus` は 1 人 30 秒、`!weeklyreport` はチャンネルで 5 分、`!idregister` は 1 人 10 秒に 1 回までです（それ以上は無視されます）。
+
 | コマンド | 内容 |
 | --- | --- |
 | `!idregister <AtCoder ID>` | 自分の Discord アカウントに AtCoder ID を登録 |
 | `!showstatus` | 今週と累計の AC 数・ポイントを表示 |
-| `!weeklyreport` | 今週（日曜 0 時〜現在）のランキングを表示 |
+| `!weeklyreport` | 今週（土曜 0 時〜現在）のランキングを表示 |
 | `!weekly` / `!weekly on` / `!weekly off` | 週間通知の状態確認／再開／停止（変更は「サーバー管理」権限が必要） |
+| `!reminder` / `!reminder <abc\|arc\|agc\|ahc> <on\|off>` | リマインド対象の確認／変更（例: `!reminder arc on`。変更は「サーバー管理」権限が必要） |
 | `!ping` | 動作確認（`pong!` と返す） |
 | `!help` | コマンド一覧 |
 
@@ -28,9 +32,10 @@ IsikitaBot/
 ├── isikitabot/          # Bot 本体 (python -m isikitabot で起動)
 │   ├── __main__.py      # エントリポイント: 設定読込 → DB 初期化 → Bot 起動
 │   ├── config.py        # .env / 環境変数の読み込み
-│   ├── bot.py           # Discord のコマンドと週間通知タスク
+│   ├── bot.py           # Discord のコマンド, 週間通知・リマインドのタスク
 │   ├── weekly.py        # 週の区切り・ポイント集計・ランキング作成
 │   ├── atcoder.py       # AtCoder / AtCoder Problems API の呼び出し
+│   ├── contests.py      # 予定されたコンテストの取得とリマインド判定
 │   └── db.py            # SQLite の読み書き
 ├── tests/               # ユニットテスト
 ├── deploy/              # GCE VM 用 (systemd ユニット, セットアップ/更新スクリプト)
@@ -39,7 +44,7 @@ IsikitaBot/
 └── requirements.txt
 ```
 
-依存関係は `bot → weekly → atcoder → db` の一方向です。
+依存関係は `bot → weekly → atcoder → db`、`bot → contests` の一方向です。
 
 ### 処理の流れ
 
@@ -49,10 +54,19 @@ IsikitaBot/
 
 ### 週間通知
 
+- 週の区切りを金曜 24 時にしているのは、土日のコンテストの問題に difficulty が付くまで数日かかるためです
+  （ポイントは通知を作る時点の difficulty で計算します）
 - 5 分ごとに「直近の終了済み週が通知済みか」を確認し、未通知なら送信します（起動直後も確認）
+- 週の終わりから 24 時間以上たっても送れていない週は、古いので送らずに飛ばします
 - 本文は最初に作成した時点で DB (`weekly_reports`) に保存し、ページごとに送信済みを記録します。
   API 取得や送信に失敗した場合は次のチェックで再試行します
 - Bot が止まっている間は送信できないので、常時起動しておいてください（下記 VM 運用）
+
+### コンテストのリマインド
+
+- [AtCoder のコンテスト一覧](https://atcoder.jp/contests/) の「予定されたコンテスト」を 30 分ごとに読み込みます（公式 API が無いため）
+- 1 分ごとに確認し、開始 15 分前〜開始までの対象コンテストを 1 回だけ通知します。開始後は送りません
+- 種類はコンテスト ID の先頭（`abc484` → ABC）で判定します。企業コンなどはリマインド対象外です
 
 ### データベース
 
@@ -64,8 +78,9 @@ IsikitaBot/
 | `user_mapping` | Discord ユーザー ID ↔ AtCoder ID |
 | `atcoder_sync` | AtCoder ID ごとの取得済み提出時刻（差分取得用） |
 | `atcoder_ac_problems` | AC 済み問題と初 AC 時刻 |
-| `bot_settings` | 週間通知の ON/OFF |
+| `bot_settings` | 週間通知の ON/OFF、リマインド対象 |
 | `weekly_reports` | 週間通知の本文と送信済みフラグ |
+| `contest_reminders` | リマインド送信済みのコンテスト |
 
 ## 事前準備（Discord）
 
@@ -99,6 +114,7 @@ bash deploy/setup.sh          # 再実行すると systemd に登録されて起
 
 `setup.sh` は Python 仮想環境（`.venv`）を作り、`deploy/isikitabot.service` を systemd に登録します。
 これで VM の再起動やクラッシュ時にも自動で起動し直します。
+Bot プロセスは一般ユーザー権限で動き、書き込めるのは `data/` だけに制限しています（`DB_PATH` を `data/` の外に変える場合は、ユニットの `ReadWritePaths` も変更してください）。
 
 ### 3. 運用コマンド
 

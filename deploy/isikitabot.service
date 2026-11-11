@@ -4,6 +4,9 @@
 Description=IsikitaBot (AtCoder Discord bot)
 Wants=network-online.target
 After=network-online.target
+# 設定ミスで即終了を繰り返す場合は 5 分で 10 回までに抑える
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -11,11 +14,23 @@ User=__USER__
 WorkingDirectory=__DIR__
 ExecStart=__DIR__/.venv/bin/python -m isikitabot
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=always
 RestartSec=10
-# 設定ミスで即終了を繰り返す場合は 5 分で 10 回までに抑える
-StartLimitIntervalSec=300
-StartLimitBurst=10
+
+# 権限の制限: 乗っ取られても被害を広げないよう, 書き込みは data/ のみ許可する.
+# (DB_PATH を data/ の外に変えた場合は ReadWritePaths も合わせて変更する)
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=__DIR__/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

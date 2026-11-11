@@ -11,13 +11,17 @@ from .helpers import use_temp_db
 
 
 class WeekBoundaryTests(unittest.TestCase):
-    def test_sunday_boundary(self):
-        saturday_night = datetime(2026, 10, 10, 23, 59, 59, tzinfo=JST)
-        sunday = datetime(2026, 10, 11, tzinfo=JST)
-        self.assertEqual(weekly.week_start(saturday_night), datetime(2026, 10, 4, tzinfo=JST))
-        self.assertEqual(weekly.week_start(sunday), sunday)
-        self.assertEqual(weekly.last_completed_week(sunday),
-                         (datetime(2026, 10, 4, tzinfo=JST), sunday))
+    def test_friday_midnight_boundary(self):
+        friday_night = datetime(2026, 11, 13, 23, 59, 59, tzinfo=JST)
+        saturday = datetime(2026, 11, 14, tzinfo=JST)
+        self.assertEqual(weekly.week_start(friday_night), datetime(2026, 11, 7, tzinfo=JST))
+        self.assertEqual(weekly.week_start(saturday), saturday)
+        self.assertEqual(weekly.last_completed_week(saturday),
+                         (datetime(2026, 11, 7, tzinfo=JST), saturday))
+
+    def test_header_uses_24_oclock(self):
+        header = weekly.report_header(datetime(2026, 11, 7, tzinfo=JST), datetime(2026, 11, 14, tzinfo=JST))
+        self.assertIn('11/07(土) 00:00 ～ 11/13(金) 24:00', header)
 
     def test_displayed_difficulty(self):
         self.assertEqual(atcoder.displayed_difficulty(1200), 1200)
@@ -88,13 +92,13 @@ class ReportTests(unittest.TestCase):
             status = weekly.user_status('user', now)
             self.assertEqual(status.week, Stats(3, 300, 1))
             self.assertEqual(status.total, Stats(4, 1299, 1))
-            self.assertEqual(weekly.user_status('user', datetime(2026, 10, 11, tzinfo=JST)).week,
+            self.assertEqual(weekly.user_status('user', datetime(2026, 10, 10, tzinfo=JST)).week,
                              Stats(0, 0, 0))
         self.sync.return_value = False
         self.assertIsNone(weekly.user_status('user', now))
 
     def test_weekly_report_is_saved_and_retried(self):
-        now = datetime(2026, 10, 11, tzinfo=JST)
+        now = datetime(2026, 10, 10, 0, 3, tzinfo=JST)
         start, end = weekly.last_completed_week(now)
         a, b = int(start.timestamp()), int(end.timestamp())
         db.register_user('1', 'alice')
@@ -117,15 +121,22 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(weekly.pending_weekly_report({}, now), (key, []))
 
     def test_api_failure_saves_nothing(self):
+        now = datetime(2026, 10, 10, 0, 3, tzinfo=JST)
         db.register_user('1', 'alice')
         with patch.object(atcoder, 'get_difficulties', return_value=None):
             with self.assertRaises(weekly.ReportError):
-                weekly.pending_weekly_report({})
+                weekly.pending_weekly_report({}, now)
         self.sync.return_value = False
         with patch.object(atcoder, 'get_difficulties', return_value={}):
             with self.assertRaises(weekly.ReportError):
-                weekly.pending_weekly_report({})
-        self.assertEqual(db.get_report_pages(int(weekly.week_start().timestamp())), [])
+                weekly.pending_weekly_report({}, now)
+        self.assertEqual(db.get_report_pages(int(weekly.week_start(now).timestamp())), [])
+
+    def test_stale_week_is_not_sent(self):
+        db.register_user('1', 'alice')
+        late = datetime(2026, 10, 11, 0, 1, tzinfo=JST)  # 週の終わりから 24 時間以上後
+        with patch.object(atcoder, 'get_difficulties', side_effect=AssertionError):
+            self.assertEqual(weekly.pending_weekly_report({}, late)[1], [])
 
     def test_current_week_report_skips_failed_users(self):
         db.register_user('1', 'alice')

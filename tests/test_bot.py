@@ -1,8 +1,9 @@
 import unittest
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from isikitabot import db, weekly
+from isikitabot import contests, db, weekly
 from isikitabot.bot import AtCoderCog
 
 from .helpers import use_temp_db
@@ -69,6 +70,36 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(weekly, 'pending_weekly_report', side_effect=weekly.ReportError('x')), \
                 self.assertLogs('isikitabot.bot', 'ERROR'):
             await self.cog.send_pending_weekly_report()
+
+    async def test_reminder_settings(self):
+        reminder = self.cog.reminder_settings.callback
+        self.assertEqual(db.reminder_types(contests.DEFAULT_TYPES), {'abc'})
+        await reminder(self.cog, self.ctx, 'ARC', 'on')
+        self.assertEqual(db.reminder_types(contests.DEFAULT_TYPES), {'abc', 'arc'})
+        await reminder(self.cog, self.ctx, 'abc', 'off')
+        self.assertEqual(db.reminder_types(contests.DEFAULT_TYPES), {'arc'})
+        await reminder(self.cog, self.ctx, 'xyz', 'on')
+        await reminder(self.cog, self.ctx, 'agc')
+        self.assertEqual(db.reminder_types(contests.DEFAULT_TYPES), {'arc'})
+        self.ctx.author.guild_permissions.manage_guild = False
+        await reminder(self.cog, self.ctx, 'agc', 'on')
+        self.assertEqual(db.reminder_types(contests.DEFAULT_TYPES), {'arc'})
+        await reminder(self.cog, self.ctx)  # 確認だけなら権限不要
+        self.assertIn('✅ ARC', self.ctx.send.await_args.args[0])
+
+    async def test_reminder_sent_once(self):
+        start = weekly.now_jst() + timedelta(minutes=10)
+        upcoming = [
+            contests.Contest('abc999', 'AtCoder Beginner Contest 999', start, timedelta(minutes=100)),
+            contests.Contest('arc999', 'AtCoder Regular Contest 999', start, timedelta(minutes=120)),
+        ]
+        with patch.object(contests, 'upcoming_contests', return_value=upcoming):
+            await self.cog.send_due_reminders()
+            await self.cog.send_due_reminders()
+        self.assertEqual(self.channel.send.await_count, 1)
+        self.assertIn('ABC', self.channel.send.await_args.args[0].upper())
+        self.assertTrue(db.reminder_sent('abc999'))
+        self.assertFalse(db.reminder_sent('arc999'))
 
     async def test_showstatus_unregistered(self):
         await self.cog.showstatus.callback(self.cog, self.ctx)
