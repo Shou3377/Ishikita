@@ -1,7 +1,7 @@
 import sqlite3
 import unittest
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from isikitabot import atcoder, db, weekly
@@ -74,12 +74,43 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(db.first_ac_problems('user', 21, 100), ['b'])
 
 
+class ContestEndTests(unittest.TestCase):
+    def test_problem_contest_ends(self):
+        contests = [
+            {'id': 'abc999', 'start_epoch_second': 1000, 'duration_second': 6000, 'rate_change': ' ~ 1999'},
+            {'id': 'abc001', 'start_epoch_second': 10, 'duration_second': 6000, 'rate_change': '-'},
+            {'id': 'ahc999', 'start_epoch_second': 1000, 'duration_second': 14400, 'rate_change': 'All'},
+            {'id': 'long', 'start_epoch_second': 1000, 'duration_second': 864000, 'rate_change': 'All'},
+            {'id': 'arc999', 'start_epoch_second': 9000, 'duration_second': 7200, 'rate_change': ' ~ 2799'},
+        ]
+        contest_problems = [
+            {'contest_id': 'abc999', 'problem_id': 'abc999_a'},
+            {'contest_id': 'arc999', 'problem_id': 'abc999_a'},  # 遅い方を採る
+            {'contest_id': 'abc001', 'problem_id': 'abc001_a'},
+            {'contest_id': 'ahc999', 'problem_id': 'ahc999_a'},
+            {'contest_id': 'long', 'problem_id': 'long_a'},
+        ]
+        responses = {atcoder.CONTESTS_URL: contests, atcoder.CONTEST_PROBLEMS_URL: contest_problems}
+
+        def fake_get(url, **kwargs):
+            return type('R', (), {'json': lambda self: responses[url]})()
+
+        with patch.object(atcoder, '_kenkoooo_get', side_effect=fake_get), \
+                patch.object(atcoder, '_contest_end_cache', None):
+            self.assertEqual(atcoder.get_problem_contest_ends(), {'abc999_a': 16200})
+
+
 class ReportTests(unittest.TestCase):
     def setUp(self):
         use_temp_db(self)
         sync = patch.object(atcoder, 'sync_submissions', return_value=True)
         self.sync = sync.start()
         self.addCleanup(sync.stop)
+        ends = patch.object(atcoder, 'get_problem_contest_ends', return_value={})
+        self.contest_ends = ends.start()
+        self.addCleanup(ends.stop)
+        weekly._next_attempt.clear()
+        self.addCleanup(weekly._next_attempt.clear)
 
     def test_user_status(self):
         now = datetime(2026, 10, 9, 12, tzinfo=JST)
@@ -134,8 +165,79 @@ class ReportTests(unittest.TestCase):
 
     def test_stale_week_is_not_sent(self):
         db.register_user('1', 'alice')
-        late = datetime(2026, 10, 11, 0, 1, tzinfo=JST)  # 週の終わりから 24 時間以上後
+        late = datetime(2026, 10, 10, tzinfo=JST) + weekly.REPORT_GRACE + timedelta(minutes=1)
         with patch.object(atcoder, 'get_difficulties', side_effect=AssertionError):
+            self.assertEqual(weekly.pending_weekly_report({}, late)[1], [])
+
+    def test_waits_for_difficulty_of_friday_contest(self):
+        end = datetime(2026, 10, 10, tzinfo=JST)
+        b = int(end.timestamp())
+        db.register_user('1', 'alice')
+        db.save_accepted('alice', b, {'abc999_a': b - 3600, 'ahc999_a': b - 3600, 'old': b - 7200})
+        # abc999 はその週の金曜夜に終わった, ahc999 は対象外 (get_problem_contest_ends に無い).
+        self.contest_ends.return_value = {'abc999_a': b - 600, 'old': b - 30 * 86400}
+        diffs = {'x': 1}
+
+        with patch.object(atcoder, 'get_difficulties', return_value=diffs):
+            self.assertEqual(weekly.pending_weekly_report({}, end + timedelta(minutes=3))[1], [])
+            # 保留中は HOLD_RECHECK まで集計し直さない.
+            with patch.object(weekly, 'collect_ranking', side_effect=AssertionError):
+                self.assertEqual(weekly.pending_weekly_report({}, end + timedelta(minutes=8))[1], [])
+        self.assertTrue(weekly.needs_report_creation(end + timedelta(minutes=8)))
+
+        # difficulty が付いたら作成する.
+        diffs['abc999_a'] = 400
+        with patch.object(atcoder, 'get_difficulties', return_value=diffs):
+            pages = weekly.pending_weekly_report({}, end + timedelta(minutes=40))[1]
+        self.assertIn('1: 400pt（新規AC 3問、diff未設定 2問）', pages[0][1])
+        self.assertFalse(weekly.needs_report_creation(end + timedelta(minutes=40)))
+
+    def test_difficulty_wait_has_limit(self):
+        end = datetime(2026, 10, 10, tzinfo=JST)
+        b = int(end.timestamp())
+        db.register_user('1', 'alice')
+        db.save_accepted('alice', b, {'abc999_a': b - 3600})
+        self.contest_ends.return_value = {'abc999_a': b - 600}
+        with patch.object(atcoder, 'get_difficulties', return_value={}):
+            self.assertEqual(weekly.pending_weekly_report({}, end + timedelta(hours=47))[1], [])
+            pages = weekly.pending_weekly_report({}, end + weekly.DIFFICULTY_WAIT_LIMIT)[1]
+        self.assertIn('diff未設定 1問', pages[0][1])
+
+    def test_unknown_contest_info_waits(self):
+        end = datetime(2026, 10, 10, tzinfo=JST)
+        db.register_user('1', 'alice')
+        db.save_accepted('alice', 0, {'p': int(end.timestamp()) - 10})
+        self.contest_ends.return_value = None
+        with patch.object(atcoder, 'get_difficulties', return_value={}):
+            self.assertEqual(weekly.pending_weekly_report({}, end)[1], [])
+
+    def test_sync_failure_falls_back_after_limit(self):
+        end = datetime(2026, 10, 10, tzinfo=JST)
+        b = int(end.timestamp())
+        db.register_user('1', 'alice')
+        db.register_user('2', 'bob')
+        db.save_accepted('alice', b, {'a': b - 10})
+        db.save_accepted('bob', b, {'b': b - 10})
+        self.sync.side_effect = lambda user: user != 'bob'
+        with patch.object(atcoder, 'get_difficulties', return_value={'a': 100, 'b': 200}):
+            with self.assertRaises(weekly.ReportError):
+                weekly.pending_weekly_report({}, end + timedelta(minutes=5))
+            pages = weekly.pending_weekly_report({}, end + weekly.SYNC_RETRY_LIMIT)[1]
+        text = pages[0][1]
+        self.assertIn('2: 200pt（新規AC 1問） ⚠️最新の提出を取得できず', text)
+        self.assertIn('1: 100pt（新規AC 1問）\n', text)
+
+    def test_notice_when_report_was_never_created(self):
+        end = datetime(2026, 10, 10, tzinfo=JST)
+        db.register_user('1', 'alice')
+        with patch.object(atcoder, 'get_difficulties', return_value=None):
+            with self.assertRaises(weekly.ReportError):
+                weekly.pending_weekly_report({}, end + timedelta(minutes=5))
+        late = end + weekly.REPORT_GRACE + timedelta(minutes=1)
+        with patch.object(atcoder, 'get_difficulties', side_effect=AssertionError):
+            key, pages = weekly.pending_weekly_report({}, late)
+            self.assertIn('作成できませんでした', pages[0][1])
+            weekly.mark_sent(key, pages[0][0])
             self.assertEqual(weekly.pending_weekly_report({}, late)[1], [])
 
     def test_current_week_report_skips_failed_users(self):

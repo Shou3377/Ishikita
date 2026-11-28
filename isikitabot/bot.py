@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 import discord
 from discord.ext import commands, tasks
@@ -13,10 +14,11 @@ log = logging.getLogger(__name__)
 
 WEEKLY_CHECK_MINUTES = 5
 REMINDER_CHECK_MINUTES = 1
+DISPLAY_NAME_CACHE_SECONDS = 10 * 60
 
 HELP_TEXT = (
     '!idregister AtCoderユーザー名\n'
-    '   自分のDiscordアカウントにAtCoder IDを登録します。例: !idregister chokudai\n'
+    '   自分のDiscordアカウントにAtCoder IDを登録し、提出履歴を取得します。例: !idregister chokudai\n'
     '!showstatus\n'
     '   今週と累計のAC数・獲得ポイントを表示します。\n'
     '!weeklyreport\n'
@@ -32,7 +34,8 @@ HELP_TEXT = (
     '\n'
     '週は金曜24時（日本時間）区切りです。その週に初めてACした問題のdifficulty合計がポイントです。\n'
     '再ACは数えず、difficulty未設定の問題は0点です。\n'
-    '毎週金曜24時を過ぎると、その週（土曜0時〜金曜24時）のランキングを自動で通知します。'
+    '毎週金曜24時を過ぎると、その週（土曜0時〜金曜24時）のランキングを自動で通知します。\n'
+    '金曜夜のコンテストの問題にdifficultyが付くまでは通知を待ちます（最大48時間）。'
 )
 
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -43,6 +46,9 @@ class AtCoderCog(commands.Cog):
         self.bot = bot
         self.channel_id = channel_id
         self._report_lock = asyncio.Lock()
+        self._names_cache: dict[str, str] | None = None
+        self._names_cached_at = 0.0
+        self._background_tasks: set[asyncio.Task] = set()
 
     async def cog_load(self) -> None:
         self.weekly_report_task.start()
@@ -51,6 +57,8 @@ class AtCoderCog(commands.Cog):
     async def cog_unload(self) -> None:
         self.weekly_report_task.cancel()
         self.reminder_task.cancel()
+        for task in self._background_tasks:
+            task.cancel()
 
     async def cog_check(self, ctx: commands.Context) -> bool:
         # !ping 以外は指定チャンネルでのみ反応する.
@@ -63,7 +71,13 @@ class AtCoderCog(commands.Cog):
         return self.bot.get_channel(self.channel_id) or await self.bot.fetch_channel(self.channel_id)
 
     async def display_names(self) -> dict[str, str]:
-        """登録ユーザーの {Discord ID: サーバーでの表示名}. 引けない人は ID のまま."""
+        """登録ユーザーの {Discord ID: サーバーでの表示名}. 引けない人は ID のまま.
+
+        members intent が無いため 1 人ずつ fetch_member することになるので, 短時間キャッシュする.
+        """
+        if (self._names_cache is not None
+                and time.monotonic() - self._names_cached_at < DISPLAY_NAME_CACHE_SECONDS):
+            return self._names_cache
         channel = await self.get_channel()
         guild = getattr(channel, 'guild', None)
         names = {}
@@ -75,6 +89,7 @@ class AtCoderCog(commands.Cog):
                 member = None
             if member:
                 names[discord_id] = member.display_name
+        self._names_cache, self._names_cached_at = names, time.monotonic()
         return names
 
     # ---- コマンド ----
@@ -98,11 +113,23 @@ class AtCoderCog(commands.Cog):
             await self.reply(ctx, 'AtCoder のユーザーが見つかりませんでした。IDを確認してもう一度入力してください。')
             return
         await asyncio.to_thread(db.register_user, str(ctx.author.id), atcoder_user_id)
-        await self.reply(
-            ctx,
-            f'{atcoder_user_id} を登録しました。\n'
-            '`!showstatus` で提出履歴を取得します（初回は少し時間がかかります）。',
-        )
+        self._names_cache = None  # 新しく登録した人の表示名を引けるように
+        await self.reply(ctx, f'{atcoder_user_id} を登録しました。提出履歴の取得を始めます（初回は少し時間がかかります）。')
+        task = asyncio.create_task(self.initial_sync(ctx, atcoder_user_id))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def initial_sync(self, ctx: commands.Context, atcoder_user_id: str) -> None:
+        """登録直後に提出履歴を取得しておき, 週間集計で全履歴を取りに行かずに済むようにする."""
+        try:
+            ok = await asyncio.to_thread(atcoder.sync_submissions, atcoder_user_id)
+            if ok:
+                await self.reply(ctx, f'{atcoder_user_id} の提出履歴の取得が完了しました。`!showstatus` で確認できます。')
+            else:
+                await self.reply(ctx, f'{atcoder_user_id} の提出履歴を取得できませんでした。'
+                                      '`!showstatus` を実行すると再度取得します。')
+        except Exception:
+            log.exception('登録時の提出履歴の取得に失敗: %s', atcoder_user_id)
 
     @commands.command()
     @commands.cooldown(1, 30, commands.BucketType.user)
@@ -238,8 +265,11 @@ class AtCoderCog(commands.Cog):
             try:
                 if not await asyncio.to_thread(db.weekly_notifications_enabled):
                     return
-                key, pages = await asyncio.to_thread(
-                    weekly.pending_weekly_report, await self.display_names())
+                # 表示名が要るのは本文を新しく作るときだけ (送信済みの週に毎回 fetch_member しない).
+                now = weekly.now_jst()
+                needs_names = await asyncio.to_thread(weekly.needs_report_creation, now)
+                names = await self.display_names() if needs_names else {}
+                key, pages = await asyncio.to_thread(weekly.pending_weekly_report, names, now)
                 if not pages:
                     return
                 channel = await self.get_channel()

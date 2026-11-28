@@ -1,9 +1,10 @@
+import asyncio
 import unittest
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from isikitabot import contests, db, weekly
+from isikitabot import atcoder, contests, db, weekly
 from isikitabot.bot import AtCoderCog
 
 from .helpers import use_temp_db
@@ -59,7 +60,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.args for c in mark_sent.call_args_list], [(1, 0), (1, 1)])
 
     async def test_disable_during_report_preparation(self):
-        def prepare(_names):
+        def prepare(*_args):
             db.set_weekly_notifications(False)
             return 1, [(0, 'report')]
         with patch.object(weekly, 'pending_weekly_report', side_effect=prepare):
@@ -100,6 +101,37 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ABC', self.channel.send.await_args.args[0].upper())
         self.assertTrue(db.reminder_sent('abc999'))
         self.assertFalse(db.reminder_sent('arc999'))
+
+    async def test_names_fetched_only_when_creating_report(self):
+        self.cog.display_names = AsyncMock(return_value={'1': 'Alice'})
+        with patch.object(weekly, 'needs_report_creation', return_value=False), \
+                patch.object(weekly, 'pending_weekly_report', return_value=(1, [])) as pending:
+            await self.cog.send_pending_weekly_report()
+        self.cog.display_names.assert_not_awaited()
+        self.assertEqual(pending.call_args.args[0], {})
+        with patch.object(weekly, 'needs_report_creation', return_value=True), \
+                patch.object(weekly, 'pending_weekly_report', return_value=(1, [])) as pending:
+            await self.cog.send_pending_weekly_report()
+        self.assertEqual(pending.call_args.args[0], {'1': 'Alice'})
+
+    async def test_display_names_cached(self):
+        member = SimpleNamespace(display_name='Alice')
+        guild = SimpleNamespace(get_member=MagicMock(return_value=None),
+                                fetch_member=AsyncMock(return_value=member))
+        self.channel.guild = guild
+        db.register_user('1', 'alice')
+        self.assertEqual(await self.cog.display_names(), {'1': 'Alice'})
+        self.assertEqual(await self.cog.display_names(), {'1': 'Alice'})
+        self.assertEqual(guild.fetch_member.await_count, 1)
+
+    async def test_idregister_starts_sync(self):
+        with patch.object(atcoder, 'user_exists', return_value=True), \
+                patch.object(atcoder, 'sync_submissions', return_value=True) as sync:
+            await self.cog.idregister.callback(self.cog, self.ctx, 'alice')
+            await asyncio.gather(*self.cog._background_tasks)
+        sync.assert_called_once_with('alice')
+        self.assertEqual(db.get_atcoder_id('1'), 'alice')
+        self.assertIn('完了しました', self.ctx.send.await_args.args[0])
 
     async def test_showstatus_unregistered(self):
         await self.cog.showstatus.callback(self.cog, self.ctx)

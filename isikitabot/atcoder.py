@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 
 PROBLEM_MODELS_URL = 'https://kenkoooo.com/atcoder/resources/problem-models.json'
 SUBMISSIONS_URL = 'https://kenkoooo.com/atcoder/atcoder-api/v3/user/submissions'
+CONTESTS_URL = 'https://kenkoooo.com/atcoder/resources/contests.json'
+CONTEST_PROBLEMS_URL = 'https://kenkoooo.com/atcoder/resources/contest-problem.json'
 USER_PAGE_URL = 'https://atcoder.jp/users/{}'
 
 DIFFICULTY_CACHE_SECONDS = 3600
@@ -35,6 +37,13 @@ _last_request_at = 0.0
 _difficulty_lock = threading.Lock()
 _difficulty_cache: dict[str, int] | None = None
 _difficulty_cached_at = 0.0
+
+_contest_end_lock = threading.Lock()
+_contest_end_cache: dict[str, int] | None = None
+_contest_end_cached_at = 0.0
+
+# difficulty が付く見込みのあるコンテストの上限時間. これより長いもの (長期のヒューリスティック等) は除く.
+MAX_RATED_CONTEST_SECONDS = 5 * 3600
 
 
 def _kenkoooo_get(url: str, **kwargs) -> requests.Response:
@@ -97,6 +106,57 @@ def get_difficulties() -> dict[str, int] | None:
         _difficulty_cache = difficulties
         _difficulty_cached_at = time.monotonic()
         return difficulties
+
+
+def expects_difficulty(contest: dict) -> bool:
+    """difficulty が付く見込みのあるコンテストか (レート変動あり・アルゴリズム).
+
+    AHC などのヒューリスティックや unrated のコンテストは, 待っても difficulty が付かない.
+    """
+    contest_id = contest.get('id')
+    duration = contest.get('duration_second')
+    return (isinstance(contest_id, str) and not contest_id.startswith('ahc')
+            and contest.get('rate_change') not in (None, '-')
+            and type(duration) is int and 0 < duration <= MAX_RATED_CONTEST_SECONDS)
+
+
+def get_problem_contest_ends() -> dict[str, int] | None:
+    """{problem_id: difficulty が付く見込みのあるコンテストの終了時刻 (epoch 秒)}.
+
+    同じ問題が複数のコンテストにある場合は遅い方. 1 時間キャッシュする. 失敗時は None
+    (古いキャッシュがあればそれ).
+    """
+    global _contest_end_cache, _contest_end_cached_at
+    with _contest_end_lock:
+        if (_contest_end_cache is not None
+                and time.monotonic() - _contest_end_cached_at < DIFFICULTY_CACHE_SECONDS):
+            return _contest_end_cache
+        try:
+            contests = _kenkoooo_get(CONTESTS_URL).json()
+            contest_problems = _kenkoooo_get(CONTEST_PROBLEMS_URL).json()
+        except (requests.RequestException, ValueError):
+            log.warning('コンテスト情報の取得に失敗', exc_info=True)
+            return _contest_end_cache
+        if not isinstance(contests, list) or not isinstance(contest_problems, list):
+            log.warning('コンテスト情報のレスポンス形式が不正です')
+            return _contest_end_cache
+
+        contest_ends = {}
+        for contest in contests:
+            if isinstance(contest, dict) and expects_difficulty(contest) \
+                    and type(contest.get('start_epoch_second')) is int:
+                contest_ends[contest['id']] = contest['start_epoch_second'] + contest['duration_second']
+        problem_ends: dict[str, int] = {}
+        for item in contest_problems:
+            if not isinstance(item, dict):
+                continue
+            end = contest_ends.get(item.get('contest_id'))
+            problem_id = item.get('problem_id')
+            if end is not None and isinstance(problem_id, str):
+                problem_ends[problem_id] = max(problem_ends.get(problem_id, end), end)
+        _contest_end_cache = problem_ends
+        _contest_end_cached_at = time.monotonic()
+        return problem_ends
 
 
 def sync_submissions(atcoder_user_id: str) -> bool:

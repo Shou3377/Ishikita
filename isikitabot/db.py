@@ -194,6 +194,16 @@ def set_reminder_types(types: set[str]) -> None:
     _set_setting('reminder_types', ','.join(sorted(types)))
 
 
+def report_failed_week() -> int | None:
+    """週間通知の作成に失敗したことがある週のキー (最後の 1 件)."""
+    value = _get_setting('weekly_report_failed')
+    return int(value) if value is not None else None
+
+
+def set_report_failed_week(week_end: int) -> None:
+    _set_setting('weekly_report_failed', str(week_end))
+
+
 # ---- コンテストのリマインド ----
 
 def reminder_sent(contest_id: str) -> bool:
